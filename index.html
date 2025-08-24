@@ -1,0 +1,303 @@
+<!DOCTYPE html><html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <title>Mobil Lari – 3 Jalur</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <style>
+    :root {
+      --bg: #dfe7f1;
+      --asphalt: #111;
+      --lane-line: #fff;
+      --car-body: #ffd400; /* kuning */
+      --car-roof: #ffffff; /* putih */
+      --ui: rgba(0,0,0,.65);
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; background: var(--bg); overflow: hidden; touch-action: none; }
+    #overlay, #rotate { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; text-align:center; padding: 24px; font-family: system-ui, Arial, sans-serif; z-index: 10; }
+    #overlay { background: #111; color: #fff; }
+    #rotate { background: rgba(0,0,0,.8); color: #fff; }
+    #ui { position: fixed; top: 10px; left: 50%; transform: translateX(-50%); background: var(--ui); color: #fff; padding: 8px 14px; border-radius: 999px; font-family: system-ui, Arial, sans-serif; font-weight: 600; letter-spacing:.3px; z-index:5; }
+    #hint { position: fixed; bottom: 12px; left: 50%; transform: translateX(-50%); background: var(--ui); color:#fff; padding:6px 12px; border-radius:12px; font-family: system-ui, Arial; font-size: 14px; opacity:.9; }
+    canvas { display:block; width: 100vw; height: 100vh; }
+    button.replay { background: #fff; color:#111; border:0; padding:10px 14px; border-radius: 10px; font-weight:700; margin-top: 10px; }
+  </style>
+</head>
+<body>
+  <div id="ui">Jarak: <span id="dist">0</span> m</div>
+  <div id="hint">Tap sisi kiri/kanan untuk pindah jalur</div>
+  <div id="overlay"></div>
+  <div id="rotate">Putar perangkat ke <b>portrait</b></div>
+  <canvas id="game"></canvas><script>
+(function(){
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const uiDist = document.getElementById('dist');
+  const overlay = document.getElementById('overlay');
+  const rotate = document.getElementById('rotate');
+
+  // --- Hanya Mobile: blokir desktop/non-touch ---
+  const isTouch = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
+  function isMobilePortrait(){ return window.innerWidth <= 820 && window.innerHeight > window.innerWidth; }
+  function guardDevice(){
+    if (!isTouch || window.innerWidth > 1024) {
+      overlay.style.display = 'flex';
+      overlay.innerHTML = '<div><h2>Game ini hanya untuk browser handphone</h2><p>Buka di ponsel dan gunakan layar portrait.</p></div>';
+      return false;
+    }
+    overlay.style.display = 'none';
+    return true;
+  }
+  function guardOrientation(){
+    if (window.innerWidth > window.innerHeight) {
+      rotate.style.display = 'flex';
+      return false;
+    } else { rotate.style.display = 'none'; return true; }
+  }
+
+  if (!guardDevice()) return;
+
+  let W = canvas.width = window.innerWidth * devicePixelRatio;
+  let H = canvas.height = window.innerHeight * devicePixelRatio;
+  ctx.scale(devicePixelRatio, devicePixelRatio);
+
+  // --- Parameter dunia (meter -> piksel) ---
+  const pxPerMeter = 40; // 1 m = 40 px (kira-kira)
+  let speedMps = 8;      // kecepatan awal (meter/detik)
+  const accel = 0.3;     // percepatan ringan (m/det^2) untuk tantangan
+
+  // --- Jalan & Lajur ---
+  let roadMarginX, roadLeft, roadWidth, laneWidth, laneCenters;
+  function layout(){
+    W = canvas.width = window.innerWidth * devicePixelRatio;
+    H = canvas.height = window.innerHeight * devicePixelRatio;
+    ctx.setTransform(1,0,0,1,0,0);
+    ctx.scale(devicePixelRatio, devicePixelRatio);
+
+    const vw = window.innerWidth, vh = window.innerHeight;
+    roadMarginX = Math.max(12, vw * 0.08);
+    roadLeft = roadMarginX;
+    roadWidth = vw - roadMarginX*2;
+    laneWidth = roadWidth / 3;
+    laneCenters = [0,1,2].map(i => roadLeft + laneWidth*(i + 0.5));
+
+    // Update ukuran mobil berbasis lane
+    car.w = Math.floor(laneWidth * 0.48);
+    car.h = Math.floor(laneWidth * 0.9);
+    car.y = vh - car.h - 24;
+    car.xTarget = laneCenters[car.lane] - car.w/2;
+    if (Math.abs(car.x - car.xTarget) < 2) car.x = car.xTarget; // sinkronisasi saat resize
+  }
+
+  // --- Entity: Mobil Pemain ---
+  const car = {
+    lane: 1, x: 0, y: 0, w: 50, h: 90, xTarget: 0
+  };
+
+  // --- Entity: Rintangan ("pohon" ala Dino = kaktus) ---
+  const obstacles = []; // {lane, x, y, w, h}
+
+  // Pola spawn: tiap 5 m, bergantian jalur 0 -> 1 -> 2 -> 0 -> ...
+  let nextSpawnDist = 10; // mulai setelah 10 m supaya ada waktu reaksi awal
+  let lastSpawnLane = 2;
+
+  // --- Game state ---
+  let distance = 0; // meter
+  let lastTime = performance.now();
+  let running = true;
+  let dashOffset = 0; // animasi garis putus-putus jalan
+
+  layout();
+
+  // --- Kontrol sentuh: tap kiri/kanan ---
+  function toLocalX(clientX){ return clientX; }
+  function onTouchStart(e){
+    e.preventDefault();
+    if (!running) { restart(); return; }
+    const x = toLocalX(e.touches[0].clientX);
+    if (x < window.innerWidth/2) moveLeft(); else moveRight();
+  }
+  canvas.addEventListener('touchstart', onTouchStart, { passive: false });
+
+  function moveLeft(){ if (car.lane > 0){ car.lane--; car.xTarget = laneCenters[car.lane] - car.w/2; } }
+  function moveRight(){ if (car.lane < 2){ car.lane++; car.xTarget = laneCenters[car.lane] - car.w/2; } }
+
+  // --- Gambar Jalan ---
+  function drawRoad(dt){
+    const vw = window.innerWidth, vh = window.innerHeight;
+    // Latar halus
+    const g = ctx.createLinearGradient(0,0,0,vh);
+    g.addColorStop(0, '#e9f0f7');
+    g.addColorStop(1, '#d7e0ea');
+    ctx.fillStyle = g; ctx.fillRect(0,0,vw,vh);
+
+    // Aspal
+    ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--asphalt');
+    ctx.fillRect(roadLeft, 0, roadWidth, vh);
+
+    // Garis putus-putus (pembatas jalur)
+    const dashH = 28, gapH = 24;
+    dashOffset = (dashOffset + (speedMps * pxPerMeter) * (dt/1000)) % (dashH + gapH);
+    ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--lane-line');
+    for (let i = 1; i <= 2; i++){
+      const x = roadLeft + laneWidth * i;
+      let y = -dashOffset;
+      while (y < vh){
+        ctx.fillRect(Math.round(x - 2), Math.round(y), 4, dashH);
+        y += dashH + gapH;
+      }
+    }
+  }
+
+  // --- Gambar Mobil 2D (kuning-putih) ---
+  function roundRect(x,y,w,h,r){
+    const rr = Math.min(r, w/2, h/2);
+    ctx.beginPath();
+    ctx.moveTo(x+rr, y);
+    ctx.arcTo(x+w, y, x+w, y+h, rr);
+    ctx.arcTo(x+w, y+h, x, y+h, rr);
+    ctx.arcTo(x, y+h, x, y, rr);
+    ctx.arcTo(x, y, x+w, y, rr);
+    ctx.closePath();
+  }
+  function drawCar(){
+    const body = getComputedStyle(document.documentElement).getPropertyValue('--car-body');
+    const roof = getComputedStyle(document.documentElement).getPropertyValue('--car-roof');
+    // roda
+    ctx.fillStyle = '#333';
+    const wheelW = car.w*0.22, wheelH = car.h*0.16;
+    ctx.fillRect(car.x - wheelW*0.2, car.y + car.h*0.15, wheelW, wheelH);
+    ctx.fillRect(car.x + car.w - wheelW*0.8, car.y + car.h*0.15, wheelW, wheelH);
+    ctx.fillRect(car.x - wheelW*0.2, car.y + car.h*0.70, wheelW, wheelH);
+    ctx.fillRect(car.x + car.w - wheelW*0.8, car.y + car.h*0.70, wheelW, wheelH);
+    // bodi
+    ctx.fillStyle = body;
+    roundRect(car.x, car.y, car.w, car.h, Math.min(18, car.w*0.18));
+    ctx.fill();
+    // atap/kap putih
+    ctx.fillStyle = roof;
+    roundRect(car.x + car.w*0.18, car.y + car.h*0.1, car.w*0.64, car.h*0.25, 10);
+    ctx.fill();
+    // kaca depan putih
+    roundRect(car.x + car.w*0.22, car.y + car.h*0.45, car.w*0.56, car.h*0.2, 8);
+    ctx.fill();
+    // lampu
+    ctx.fillStyle = '#f7f7ae';
+    ctx.fillRect(car.x + car.w*0.15, car.y-6, car.w*0.2, 6);
+    ctx.fillRect(car.x + car.w*0.65, car.y-6, car.w*0.2, 6);
+  }
+
+  // --- Gambar Kaktus ala Dino ---
+  function drawCactus(x, y, scale){
+    // x,y adalah titik kiri-atas dari bounding box kaktus
+    // Bentuk pixelated sederhana mirip dino chrome
+    const w = 44*scale, h = 60*scale;
+    ctx.fillStyle = '#2f7b3b';
+    // batang utama
+    ctx.fillRect(x + 18*scale, y + 0*scale, 8*scale, 60*scale);
+    // lengan kiri
+    ctx.fillRect(x + 8*scale,  y + 20*scale, 8*scale, 16*scale);
+    ctx.fillRect(x + 8*scale,  y + 20*scale, 12*scale, 8*scale);
+    // lengan kanan
+    ctx.fillRect(x + 28*scale, y + 28*scale, 8*scale, 16*scale);
+    ctx.fillRect(x + 24*scale, y + 28*scale, 12*scale, 8*scale);
+    return { w, h };
+  }
+
+  function spawnObstacle(){
+    lastSpawnLane = (lastSpawnLane + 1) % 3; // bergantian
+    const scale = Math.min(1.2, Math.max(0.9, 1));
+    const w = 44*scale, h = 60*scale;
+    const xCenter = laneCenters[lastSpawnLane];
+    const x = xCenter - w/2;
+    const y = -h - 10; // mulai sedikit di atas layar
+    obstacles.push({ lane: lastSpawnLane, x, y, w, h, scale });
+  }
+
+  function update(dt){
+    // dt: ms
+    const dtSec = dt / 1000;
+    // jarak & kecepatan
+    distance += speedMps * dtSec;
+    speedMps = Math.min(18, speedMps + accel * dtSec); // batasi top speed
+    uiDist.textContent = Math.floor(distance);
+
+    // spawn setiap 5 meter
+    while (distance >= nextSpawnDist){
+      spawnObstacle();
+      nextSpawnDist += 10; // per 5 meter
+    }
+
+    // gerak mobil (lerp x)
+    car.x += (car.xTarget - car.x) * Math.min(1, dtSec*12);
+
+    // gerak rintangan turun
+    const vyPx = speedMps * pxPerMeter * dtSec;
+    for (let i = obstacles.length - 1; i >= 0; i--){
+      const o = obstacles[i];
+      o.y += vyPx;
+      // hapus jika lewat layar
+      if (o.y > window.innerHeight + 80){ obstacles.splice(i,1); continue; }
+      // deteksi tabrakan AABB yang akurat
+      const playerRect = { x: car.x, y: car.y, w: car.w, h: car.h };
+      // shrink sedikit bounding box kaktus agar adil
+      const shrink = 4;
+      const cactusRect = { x: o.x + shrink, y: o.y + shrink, w: o.w - shrink*2, h: o.h - shrink*2 };
+      if (overlap(playerRect, cactusRect)) { gameOver(); return; }
+    }
+  }
+
+  function overlap(a,b){
+    return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+  }
+
+  function draw(){
+    const vw = window.innerWidth, vh = window.innerHeight;
+    drawRoad(16);
+    // gambar rintangan
+    for (const o of obstacles){ drawCactus(o.x, o.y, o.scale); }
+    // gambar mobil
+    drawCar();
+  }
+
+  function loop(now){
+    if (!running) return;
+    const dt = Math.min(32, now - lastTime); // clamp untuk stabilitas
+    lastTime = now;
+    update(dt);
+    // clear & gambar
+    ctx.clearRect(0,0,canvas.width, canvas.height);
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  function restart(){
+    obstacles.length = 0;
+    distance = 0; speedMps = 8; nextSpawnDist = 10; lastSpawnLane = 2;
+    car.lane = 1; car.x = laneCenters[1] - car.w/2; car.xTarget = car.x;
+    overlay.style.display = 'none';
+    running = true; lastTime = performance.now(); requestAnimationFrame(loop);
+  }
+
+  function gameOver(){
+    running = false;
+    overlay.style.display = 'flex';
+    overlay.innerHTML = `<div style="max-width:420px">
+      <h2>Tabrakan!</h2>
+      <p>Jarak tempuh: <b>${Math.floor(distance)} m</b></p>
+      <button class="replay" onclick="location.reload()">Main lagi</button>
+    </div>`;
+  }
+
+  // mulai posisi mobil
+  car.x = 0; car.y = window.innerHeight - car.h - 24; car.xTarget = laneCenters[car.lane] - car.w/2; car.x = car.xTarget;
+
+  // Resize & orientation guards
+  window.addEventListener('resize', ()=>{ layout(); guardOrientation(); });
+  guardOrientation();
+
+  // Start
+  requestAnimationFrame(t=>{ lastTime = t; loop(t); });
+})();
+</script></body>
+  </html>
